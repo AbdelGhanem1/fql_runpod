@@ -108,9 +108,6 @@ class LoggingHelper:
         self.wandb_logger.log({f'{prefix}/{k}': v for k, v in data.items()}, step=step)
 
 
-
-
-
 def background_worker(dataset_paths, env_name, start_idx, queue, sparse, dataset_proportion):
     """Runs in a separate process and uses /dev/shm (RAM Disk) for instant transfers."""
     from envs.ogbench_utils import make_ogbench_env_and_datasets
@@ -196,7 +193,6 @@ class AsyncDatasetLoader:
         return Dataset.create(**ds_dict)
 
 
-
 def main(_):
     exp_name = os.environ.get('WANDB_NAME') or get_exp_name(FLAGS)
     project_name = os.environ.get('WANDB_PROJECT', 'qam-reproduce')
@@ -255,6 +251,11 @@ def main(_):
             ds_dict = {k: v for k, v in ds.items()}
             ds_dict["rewards"] = sparse_rewards
             ds = Dataset.create(**ds_dict)
+
+        print("🚀 [VRAM HACK] Bypassing PCIe Gen 1. Pushing dataset entirely to RTX 4090 VRAM...")
+        vram_dict = {k: jax.device_put(v) for k, v in ds.items()}
+        ds = Dataset.create(**vram_dict)
+        print("✅ Dataset successfully locked in VRAM!")
 
         return ds
     
@@ -366,6 +367,8 @@ def main(_):
                 
                 # Fetch pre-loaded dataset instantly
                 train_dataset = async_loader.fetch_next()
+                print("🚀 [VRAM HACK] Pushing newly swapped dataset to RTX 4090 VRAM...")
+                train_dataset = Dataset.create(**{k: jax.device_put(v) for k, v in train_dataset.items()})
 
             batch = train_dataset.sample_sequence(config['batch_size'], sequence_length=FLAGS.horizon_length, discount=discount)
             
@@ -447,11 +450,15 @@ def main(_):
             gc.collect()
             
             train_dataset = async_loader.fetch_next()
+            print("🚀 [VRAM HACK] Pushing newly swapped dataset to RTX 4090 VRAM...")
+            train_dataset = Dataset.create(**{k: jax.device_put(v) for k, v in train_dataset.items()})
             size = train_dataset.size
             
             if not FLAGS.balanced_sampling:
                 # Overwrite buffer with new data
                 for k in train_dataset:
+                    # Note: replay_buffer is on CPU, train_dataset is on GPU.
+                    # This will trigger a one-time host-device transfer every replace_interval, which is perfectly fine.
                     replay_buffer[k][:size] = train_dataset[k][:]
         
         # during online rl, the action chunk is executed fully
